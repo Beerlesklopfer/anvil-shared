@@ -60,8 +60,55 @@ fn main() {
 
     // Neu laufen, wenn sich der Wrapper aendert — sonst bliebe eine einmal
     // eingebackene Revision stehen, waehrend der Quelltext weiterwandert.
-    if let Some(w) = wrapper {
+    if let Some(ref w) = wrapper {
         println!("cargo:rerun-if-changed={}", w.display());
     }
     println!("cargo:rerun-if-changed=build.rs");
+
+    // UND WENN SICH HEAD BEWEGT. Der Wert oben ist der HEAD des REPOS, nicht
+    // der des Wrapper-Verzeichnisses — `git rev-parse HEAD` kennt keine
+    // Unterverzeichnisse. Ein Commit anderswo im selben Repo verschiebt ihn
+    // also, ohne dass sich unter anvil_wrapper/ eine Datei aendert.
+    //
+    // Gemessen am 30.08.2026, unmittelbar nachdem diese Datei entstanden war:
+    //
+    //     anvild            ANVIL_WRAPPER_GIT_SHA=d74135d   (veraltet)
+    //     tongs-modbustcp   ANVIL_WRAPPER_GIT_SHA=ac24b39   (aktuell)
+    //
+    // Zwei Programme, ein Repo, zwei Revisionen — und die ABI-Pruefung haette
+    // sie fuer verschieden gehalten, obwohl der Wrapper identisch ist. Eine
+    // Pruefung, die falschen Alarm gibt, ist so schaedlich wie eine, die
+    // schweigt: man gewoehnt sich an sie.
+    // HEAD allein genuegt NICHT: darin steht bei einem Zweig nur
+    // "ref: refs/heads/<name>" — der Commit selbst liegt in der Ref-Datei, und
+    // die aendert sich bei jedem gewoehnlichen Commit. `packed-refs` deckt den
+    // Fall ab, dass git die Refs gepackt hat.
+    if let Some(w) = wrapper {
+        let git_path = |arg: &str| -> Option<String> {
+            let out = Command::new("git")
+                .arg("-C").arg(&w)
+                .args(["rev-parse", "--git-path", arg])
+                .output()
+                .ok()?;
+            if !out.status.success() { return None; }
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if p.is_empty() { None } else { Some(p) }
+        };
+        let mut watched = vec!["HEAD".to_string(), "packed-refs".to_string()];
+        if let Ok(out) = Command::new("git")
+            .arg("-C").arg(&w)
+            .args(["symbolic-ref", "--quiet", "HEAD"])
+            .output()
+        {
+            if out.status.success() {
+                let r = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !r.is_empty() { watched.push(r); }
+            }
+        }
+        for f in watched {
+            if let Some(p) = git_path(&f) {
+                println!("cargo:rerun-if-changed={p}");
+            }
+        }
+    }
 }
