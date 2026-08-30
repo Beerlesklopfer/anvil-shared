@@ -33,3 +33,7 @@ iceoryx2 = "=0.9.2"
 # TypeDetail wird via serde gepatcht (type_name "Anvil" + size), weil dessen
 # Felder pub(crate) sind — exakt wie in Hearths bridges/anvil.rs.
 serde_json = "1"
+
+[build-dependencies]
+# EINE Rechnung fuer alle Erzeuger — siehe shared/anvil-abi/src/lib.rs.
+anvil-abi = { path = "../anvil-abi" }
