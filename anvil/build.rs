@@ -1,114 +1,119 @@
-// Baut die Revision des anvil_wrapper in die Bibliothek ein.
+// Die ABI-Kennung des anvil_wrapper — abgeleitet aus der DEKLARATION selbst.
 //
-// ── Warum es diese Datei gibt ───────────────────────────────────────────────
+// ── Warum nicht aus git ─────────────────────────────────────────────────────
 //
-// `lib.rs` meldet die eigene Herkunft ueber
+// Bis zum 30.08.2026 stand hier `git rev-parse --short HEAD`. Das ist der Stand
+// des REPOS, nicht der der Schnittstelle, und daraus folgen beide Fehler:
 //
-//     option_env!("ANVIL_WRAPPER_GIT_SHA").unwrap_or("unknown")
+//   * Ein Commit anderswo im Repo verschiebt den Wert, obwohl der Wrapper
+//     unveraendert ist → FALSCHER ALARM. Genau so gemessen: zwei Programme aus
+//     identischem Wrapper trugen `d74135d` und `ac24b39`, nur weil sie zu
+//     verschiedenen Zeitpunkten gebaut wurden.
+//   * Wer den Wrapper aendert, ohne zu committen, behaelt den alten Wert →
+//     FALSCHES SCHWEIGEN. Und das ist der Fall, fuer den die Pruefung da ist.
 //
-// Der Editor vergleicht diese Angabe mit seiner eigenen und warnt bei
-// Abweichung — anvild, die Bruecken und das erzeugte forgeiec_plc muessen aus
-// demselben Wrapper-Stand kommen, sonst werden Werte auf den Anvil-Topics
-// falsch gelesen oder fehlen ganz.
+// Und praktisch: ein Maintainer, der morgen EINE Bruecke baut, bekaeme
+// zwangslaeufig einen anderen Wert als das anvild von letzter Woche.
 //
-// NUR: die Variable hat nie jemand fuer die RUST-Seite gesetzt. Die drei
-// tongs-build.rs setzen sie als C-Define fuer den Wrapper
-// (`.define("ANVIL_WRAPPER_GIT_SHA", …)`), was den C++-Teil versorgt, aber
-// nicht `option_env!`. Es gab also keine build.rs, die
-// `cargo:rustc-env=ANVIL_WRAPPER_GIT_SHA` ausgibt — und damit stand dort
-// IMMER "unknown".
+// ── Woraus stattdessen ──────────────────────────────────────────────────────
 //
-// Gemessen am 30.08.2026: anvild meldete `anvil-rs 0.9.0 git:unknown`, und der
-// Editor warnte auf vier Bellows-Topics ueber eine ABI-Abweichung, die er gar
-// nicht pruefen konnte. Eine Warnung, die immer kommt, wird nicht mehr
-// gelesen — und die echte Abweichung faellt dann mit ihr durch.
+// Aus `anvil_iox_wrapper.h` — der C-ABI-Deklaration. Gleicher Header, gleicher
+// Wert, egal wer wann wo baut. Geaenderter Header, anderer Wert, auch ohne
+// Commit.
 //
-// Dieselbe Berechnung wie in den tongs-build.rs: kurzer HEAD des
-// Wrapper-Verzeichnisses, mit `-dirty`, wenn dort Unfestgeschriebenes liegt.
-use std::path::{Path, PathBuf};
-use std::process::Command;
+// NORMALISIERT: Kommentare und Leerraum fallen vorher weg. Sonst loeste ein
+// berichtigter Tippfehler im Kommentar einen ABI-Alarm aus — und eine Warnung,
+// die grundlos kommt, wird nicht mehr gelesen.
+//
+// Die `.cpp` bleibt aussen vor: eine Aenderung an der Umsetzung bricht keine
+// ABI, und sie mitzuzaehlen erzeugte wieder Alarm ohne Anlass.
+//
+// ── Woher der Header kommt ──────────────────────────────────────────────────
+//
+// Im Entwicklungsbaum aus `../anvil_wrapper/`. Wer ausserhalb baut, findet ihn
+// unter /usr/include/forgeiec/ — ein Symlink, den das Paket-Postinst und
+// deploy.* auf `core/anvil_wrapper/` legen (die Fassung, gegen die der erzeugte
+// PLC-Makefile wirklich uebersetzt).
+use std::path::PathBuf;
 
-fn wrapper_git_sha(wrapper_dir: &Path) -> String {
-    let head = Command::new("git")
-        .arg("-C").arg(wrapper_dir)
-        .args(["rev-parse", "--short", "HEAD"])
-        .output();
-    let sha = match head {
-        Ok(out) if out.status.success() =>
-            String::from_utf8_lossy(&out.stdout).trim().to_string(),
-        _ => return "unknown".to_string(),
-    };
-    let dirty = Command::new("git")
-        .arg("-C").arg(wrapper_dir)
-        .args(["status", "--porcelain", "--", "."])
-        .output()
-        .map(|o| !o.stdout.is_empty())
-        .unwrap_or(false);
-    if dirty { format!("{}-dirty", sha) } else { sha }
+/// Kommentare und Leerraum entfernen — der Rest IST die Schnittstelle.
+///
+/// Bewusst kein C-Parser: der koennte sich vertun und dann an der falschen
+/// Stelle schweigen. Diese Normalisierung kann im schlimmsten Fall zu viel
+/// stehen lassen (ein Alarm zu viel), nie zu wenig.
+fn normalize(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let mut i = 0usize;
+    while i < src.len() {
+        // /* … */
+        if src[i] == b'/' && i + 1 < src.len() && src[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < src.len() && !(src[i] == b'*' && src[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(src.len());
+            continue;
+        }
+        // // … bis Zeilenende
+        if src[i] == b'/' && i + 1 < src.len() && src[i + 1] == b'/' {
+            while i < src.len() && src[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Jeder Leerraum faellt weg — auch der zwischen Bezeichnern. Fuer den
+        // VERGLEICH genuegt das: es geht um Gleichheit, nicht um Lesbarkeit.
+        if !src[i].is_ascii_whitespace() {
+            out.push(src[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// FNV-1a, 64 Bit. Kein Kryptohash noetig — es geht um Gleichheit, nicht um
+/// Faelschungssicherheit. Ohne Abhaengigkeit und in jeder Sprache in zehn
+/// Zeilen nachbaubar; genau das brauchen wir, weil CMake und die tongs-build.rs
+/// denselben Wert rechnen muessen.
+fn fnv1a64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in data {
+        h ^= *b as u64;
+        // FNV-Prime = 0x100000001b3. Die Gruppierung ist heikel: ein
+        // `0x1000_0000_01b3` hat EINE NULL ZU VIEL und ergibt einen anderen,
+        // aber voellig plausibel aussehenden Hash. Genau daran ist die erste
+        // Fassung gescheitert — aufgefallen nur, weil eine zweite Umsetzung
+        // danebengerechnet hat.
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
 }
 
 fn main() {
-    // anvil/ und anvil_wrapper/ liegen nebeneinander im selben Repo.
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
-    let wrapper = manifest.parent().map(|p| p.join("anvil_wrapper"));
 
-    let sha = match wrapper {
-        Some(ref w) if w.is_dir() => wrapper_git_sha(w),
-        _ => "unknown".to_string(),
+    // Baum zuerst, dann die installierte Schnittstelle.
+    let candidates = [
+        manifest.parent().map(|p| p.join("anvil_wrapper/anvil_iox_wrapper.h")),
+        Some(PathBuf::from("/usr/include/forgeiec/anvil_iox_wrapper.h")),
+    ];
+    let header = candidates.into_iter().flatten().find(|p| p.is_file());
+
+    let abi = match header {
+        Some(ref h) => match std::fs::read(h) {
+            Ok(bytes) => format!("{:016x}", fnv1a64(&normalize(&bytes))),
+            Err(_) => "unknown".to_string(),
+        },
+        None => "unknown".to_string(),
     };
-    println!("cargo:rustc-env=ANVIL_WRAPPER_GIT_SHA={sha}");
+    println!("cargo:rustc-env=ANVIL_WRAPPER_GIT_SHA={abi}");
 
-    // Neu laufen, wenn sich der Wrapper aendert — sonst bliebe eine einmal
-    // eingebackene Revision stehen, waehrend der Quelltext weiterwandert.
-    if let Some(ref w) = wrapper {
-        println!("cargo:rerun-if-changed={}", w.display());
+    // EINE Datei — das beachtet cargo zuverlaessig. Die frueheren
+    // rerun-if-changed auf Verzeichnisse und git-Ref-Dateien taten es nicht:
+    // eine Aenderung an dieser build.rs loeste keinen Neubau aus, und die alte
+    // Kennung blieb still eingebacken.
+    if let Some(h) = header {
+        println!("cargo:rerun-if-changed={}", h.display());
     }
     println!("cargo:rerun-if-changed=build.rs");
-
-    // UND WENN SICH HEAD BEWEGT. Der Wert oben ist der HEAD des REPOS, nicht
-    // der des Wrapper-Verzeichnisses — `git rev-parse HEAD` kennt keine
-    // Unterverzeichnisse. Ein Commit anderswo im selben Repo verschiebt ihn
-    // also, ohne dass sich unter anvil_wrapper/ eine Datei aendert.
-    //
-    // Gemessen am 30.08.2026, unmittelbar nachdem diese Datei entstanden war:
-    //
-    //     anvild            ANVIL_WRAPPER_GIT_SHA=d74135d   (veraltet)
-    //     tongs-modbustcp   ANVIL_WRAPPER_GIT_SHA=ac24b39   (aktuell)
-    //
-    // Zwei Programme, ein Repo, zwei Revisionen — und die ABI-Pruefung haette
-    // sie fuer verschieden gehalten, obwohl der Wrapper identisch ist. Eine
-    // Pruefung, die falschen Alarm gibt, ist so schaedlich wie eine, die
-    // schweigt: man gewoehnt sich an sie.
-    // HEAD allein genuegt NICHT: darin steht bei einem Zweig nur
-    // "ref: refs/heads/<name>" — der Commit selbst liegt in der Ref-Datei, und
-    // die aendert sich bei jedem gewoehnlichen Commit. `packed-refs` deckt den
-    // Fall ab, dass git die Refs gepackt hat.
-    if let Some(w) = wrapper {
-        let git_path = |arg: &str| -> Option<String> {
-            let out = Command::new("git")
-                .arg("-C").arg(&w)
-                .args(["rev-parse", "--git-path", arg])
-                .output()
-                .ok()?;
-            if !out.status.success() { return None; }
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if p.is_empty() { None } else { Some(p) }
-        };
-        let mut watched = vec!["HEAD".to_string(), "packed-refs".to_string()];
-        if let Ok(out) = Command::new("git")
-            .arg("-C").arg(&w)
-            .args(["symbolic-ref", "--quiet", "HEAD"])
-            .output()
-        {
-            if out.status.success() {
-                let r = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !r.is_empty() { watched.push(r); }
-            }
-        }
-        for f in watched {
-            if let Some(p) = git_path(&f) {
-                println!("cargo:rerun-if-changed={p}");
-            }
-        }
-    }
 }
