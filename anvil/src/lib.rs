@@ -21,7 +21,7 @@
 
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -69,6 +69,12 @@ pub struct PubHandle {
     publisher: Mutex<AnvilPublisher>,
     #[allow(dead_code)]
     payload_size: usize,
+    /// The contention trace (Anwender, 09.09.2026: „aus dieser Erkenntnis
+    /// brauchen wir einen Trace-Log"): which thread holds the handle, and how
+    /// often another one had to wait. The wait is harmless now; that it
+    /// happens says two callers race on one handle — the fact that took a
+    /// day to find.
+    guard: HandleGuard,
 }
 
 /// Backs `anvil_sub_t`.
@@ -78,6 +84,64 @@ pub struct SubHandle {
     /// every task thread too.
     subscriber: Mutex<AnvilSubscriber>,
     payload_size: usize,
+    guard: HandleGuard,
+}
+
+/// Who holds a handle, and how often someone else knocked meanwhile.
+pub struct HandleGuard {
+    service: String,
+    holder: AtomicU64,
+    contentions: AtomicU64,
+}
+
+static THREAD_IDS: AtomicU64 = AtomicU64::new(1);
+thread_local! {
+    static THREAD_ID: u64 = THREAD_IDS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// A small, stable number per thread (std's ThreadId is opaque).
+fn this_thread() -> u64 {
+    THREAD_ID.with(|id| *id)
+}
+
+impl HandleGuard {
+    fn new(service: &str) -> Self {
+        Self {
+            service: service.to_string(),
+            holder: AtomicU64::new(0),
+            contentions: AtomicU64::new(0),
+        }
+    }
+
+    /// Take `m`, and if it was held by another thread, say so: the first
+    /// time and every 1000th at any debug level, every time at trace
+    /// (`anvil_set_debug(3)`). Poisoned locks still yield their value.
+    fn enter<'a, T>(&self, m: &'a Mutex<T>, what: &str) -> std::sync::MutexGuard<'a, T> {
+        let me = this_thread();
+        let guard = match m.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let other = self.holder.load(Ordering::Acquire);
+                let n = self.contentions.fetch_add(1, Ordering::Relaxed) + 1;
+                if n == 1 || n % 1000 == 0 || debug() >= 3 {
+                    eprintln!(
+                        "Anvil: contention on '{}' ({what}): thread #{me} waits for thread #{other} \
+                         — {n} so far. Two callers use one handle concurrently; the handle \
+                         serialises them, but the callers race (#114).",
+                        self.service
+                    );
+                }
+                m.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        };
+        self.holder.store(me, Ordering::Release);
+        guard
+    }
+
+    fn leave(&self) {
+        self.holder.store(0, Ordering::Release);
+    }
 }
 
 // ─── Debug + diagnostics state ──────────────────────────────────────────────
@@ -352,6 +416,33 @@ pub extern "C" fn anvil_cleanup_dead_nodes(timeout_ms: u32, failed: *mut c_int) 
     ok as c_int
 }
 
+/// Clears the holder when the call returns, whichever way.
+struct Leave<'a>(&'a HandleGuard);
+impl Drop for Leave<'_> {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
+
+/// How often another thread had to wait for this publisher — 0 means the
+/// callers never raced. Diagnostics and tests.
+#[no_mangle]
+pub extern "C" fn anvil_pub_contentions(pub_: *mut PubHandle) -> u64 {
+    if pub_.is_null() {
+        return 0;
+    }
+    unsafe { &*pub_ }.guard.contentions.load(Ordering::Relaxed)
+}
+
+/// Same for a subscriber.
+#[no_mangle]
+pub extern "C" fn anvil_sub_contentions(sub: *mut SubHandle) -> u64 {
+    if sub.is_null() {
+        return 0;
+    }
+    unsafe { &*sub }.guard.contentions.load(Ordering::Relaxed)
+}
+
 // ─── C ABI: node ────────────────────────────────────────────────────────────
 
 /// Create an iceoryx2 node. Returns NULL on failure.
@@ -436,6 +527,7 @@ pub extern "C" fn anvil_pub_create(
         _service: service,
         publisher: Mutex::new(publisher),
         payload_size,
+        guard: HandleGuard::new(&svc),
     }))
 }
 
@@ -459,9 +551,10 @@ pub extern "C" fn anvil_publish(pub_: *mut PubHandle, data: *const c_void, size:
         return -1;
     }
     let h = unsafe { &*pub_ };
-    // One thread at a time on this publisher (see PubHandle). A poisoned
-    // lock (a panic on another thread) still yields the publisher.
-    let publisher = h.publisher.lock().unwrap_or_else(|e| e.into_inner());
+    // One thread at a time on this publisher (see PubHandle); a second
+    // caller is counted and named (HandleGuard).
+    let publisher = h.guard.enter(&h.publisher, "publish");
+    let _leave = Leave(&h.guard);
     // Loan ONE element of the overridden "Anvil" type (= payload_size bytes),
     // copy the caller's bytes in, send. SAFETY: custom-payload API — the uninit
     // slice length is payload_size markers (1 byte each). Mirrors Hearth.
@@ -560,6 +653,7 @@ pub extern "C" fn anvil_sub_create(
         _service: service,
         subscriber: Mutex::new(subscriber),
         payload_size,
+        guard: HandleGuard::new(&svc),
     }))
 }
 
@@ -580,7 +674,8 @@ pub extern "C" fn anvil_receive(sub: *mut SubHandle, buf: *mut c_void, size: usi
         return -1;
     }
     let h = unsafe { &*sub };
-    let subscriber = h.subscriber.lock().unwrap_or_else(|e| e.into_inner());
+    let subscriber = h.guard.enter(&h.subscriber, "receive");
+    let _leave = Leave(&h.guard);
     // SAFETY: custom-payload receive — for the FixedSize "Anvil" type the
     // publisher sends 1 element = payload_size bytes, so the marker slice length
     // IS the byte count. Mirrors Hearth's receive path.
@@ -962,12 +1057,39 @@ mod race_tests {
         stop.store(true, Ordering::Relaxed);
         t0.join().expect("task0 thread");
         t1.join().expect("taskDiag thread");
+        // The trace fires under exactly this pattern: at least one handle
+        // saw a second thread waiting (phase-locked tasks collide every
+        // tenth cycle). Counter-check below: a single thread sees none.
+        let contentions: u64 = pubs.iter().map(|(p, _)| anvil_pub_contentions(p.0)).sum::<u64>()
+            + subs.iter().map(|(s, _)| anvil_sub_contentions(s.0)).sum::<u64>();
+        assert!(contentions > 0, "two phase-locked tasks must contend at least once");
         for (p, _) in pubs.iter() {
             anvil_pub_destroy(p.0);
         }
         for (s, _) in subs.iter() {
             anvil_sub_destroy(s.0);
         }
+        anvil_node_destroy(node);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Counter-check: one thread publishing on one handle never contends —
+    /// the trace must not cry wolf.
+    #[test]
+    fn a_single_caller_never_contends() {
+        let root = std::env::temp_dir().join(format!("anvil-race1-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        isolate(&root);
+        let node = anvil_node_create(b"plc1\0".as_ptr() as *const c_char);
+        assert!(!node.is_null());
+        let p = anvil_pub_create(node, b"Anvil/Solo\0".as_ptr() as *const c_char, 8);
+        assert!(!p.is_null());
+        let payload = [0u8; 8];
+        for _ in 0..500 {
+            let _ = anvil_publish(p, payload.as_ptr() as *const c_void, 8);
+        }
+        assert_eq!(anvil_pub_contentions(p), 0);
+        anvil_pub_destroy(p);
         anvil_node_destroy(node);
         let _ = std::fs::remove_dir_all(&root);
     }
