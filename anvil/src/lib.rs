@@ -59,7 +59,14 @@ pub struct NodeHandle {
 /// publisher; `payload_size` is the registered FixedSize element size.
 pub struct PubHandle {
     _service: AnvilService,
-    publisher: AnvilPublisher,
+    /// Behind a mutex since 09.09.2026 (#114): the PLC scheduler runs every
+    /// bridge's output scan from EVERY task thread, so one handle is used
+    /// by two threads at once. iceoryx2's publisher is `!Sync` (Rc inside);
+    /// unsynchronised it corrupted its sample bookkeeping — SIGSEGV in
+    /// `reclaim`/`allocate`, SIGILL in `index % capacity`, an Rc refcount
+    /// panic in isolation. A handle that the C world may call from any
+    /// thread must serialise itself; no caller can be trusted to.
+    publisher: Mutex<AnvilPublisher>,
     #[allow(dead_code)]
     payload_size: usize,
 }
@@ -67,7 +74,9 @@ pub struct PubHandle {
 /// Backs `anvil_sub_t`.
 pub struct SubHandle {
     _service: AnvilService,
-    subscriber: AnvilSubscriber,
+    /// Same reason as [`PubHandle::publisher`]: the input scan runs on
+    /// every task thread too.
+    subscriber: Mutex<AnvilSubscriber>,
     payload_size: usize,
 }
 
@@ -425,7 +434,7 @@ pub extern "C" fn anvil_pub_create(
     }
     Box::into_raw(Box::new(PubHandle {
         _service: service,
-        publisher,
+        publisher: Mutex::new(publisher),
         payload_size,
     }))
 }
@@ -450,10 +459,13 @@ pub extern "C" fn anvil_publish(pub_: *mut PubHandle, data: *const c_void, size:
         return -1;
     }
     let h = unsafe { &*pub_ };
+    // One thread at a time on this publisher (see PubHandle). A poisoned
+    // lock (a panic on another thread) still yields the publisher.
+    let publisher = h.publisher.lock().unwrap_or_else(|e| e.into_inner());
     // Loan ONE element of the overridden "Anvil" type (= payload_size bytes),
     // copy the caller's bytes in, send. SAFETY: custom-payload API — the uninit
     // slice length is payload_size markers (1 byte each). Mirrors Hearth.
-    let mut sample = match unsafe { h.publisher.loan_custom_payload(1) } {
+    let mut sample = match unsafe { publisher.loan_custom_payload(1) } {
         Ok(s) => s,
         Err(e) => {
             if debug() >= 1 {
@@ -546,7 +558,7 @@ pub extern "C" fn anvil_sub_create(
     }
     Box::into_raw(Box::new(SubHandle {
         _service: service,
-        subscriber,
+        subscriber: Mutex::new(subscriber),
         payload_size,
     }))
 }
@@ -568,10 +580,11 @@ pub extern "C" fn anvil_receive(sub: *mut SubHandle, buf: *mut c_void, size: usi
         return -1;
     }
     let h = unsafe { &*sub };
+    let subscriber = h.subscriber.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: custom-payload receive — for the FixedSize "Anvil" type the
     // publisher sends 1 element = payload_size bytes, so the marker slice length
     // IS the byte count. Mirrors Hearth's receive path.
-    match unsafe { h.subscriber.receive_custom_payload() } {
+    match unsafe { subscriber.receive_custom_payload() } {
         Ok(Some(sample)) => {
             let markers = sample.payload();
             let n = h.payload_size.min(size).min(markers.len());
@@ -728,6 +741,234 @@ mod supervisor_tests {
         // Idempotent: nothing left to reap.
         assert_eq!(cleanup_dead_nodes_with(&cfg, Duration::from_secs(1)), (0, 0));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod churn_tests {
+    //! The PLC's sender against a subscriber that comes and goes — what
+    //! happens on the plant when anvild replaces the tongs 2 s after a PLC
+    //! start (#114). Runs in an isolated iceoryx2 namespace (own root, own
+    //! prefix) so it never touches a running daemon.
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+    use std::sync::Arc;
+    use std::thread::sleep;
+
+    const TOPIC: &[u8] = b"Anvil/Churn\0";
+    const SIZE: usize = 32;
+
+    /// Point THIS process's global iceoryx2 config at an isolated namespace.
+    fn isolate(root: &std::path::Path) {
+        let file = root.join("config.toml");
+        std::fs::write(
+            &file,
+            format!(
+                "[global]\nroot-path = \"{}/\"\nprefix = \"iox2churn_\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
+        let fp = FilePath::new(file.to_str().unwrap().as_bytes()).unwrap();
+        Config::setup_global_config_from_file(&fp).expect("isolated iceoryx2 config");
+    }
+
+    /// The tongs half: subscribe, read for a while, then leave — gracefully
+    /// (ANVIL_CHURN_MODE=graceful, like a SIGTERM'd tongs) or by being killed.
+    #[test]
+    #[ignore = "child of a_publisher_survives_subscriber_churn"]
+    fn child_subscribes() {
+        let Ok(root) = std::env::var("ANVIL_TEST_ROOT") else { return };
+        isolate(std::path::Path::new(&root));
+        let node = anvil_node_create(b"tongs\0".as_ptr() as *const c_char);
+        assert!(!node.is_null());
+        let sub = anvil_sub_create(node, TOPIC.as_ptr() as *const c_char, SIZE);
+        assert!(!sub.is_null());
+        let mut buf = [0u8; SIZE];
+        let graceful = std::env::var("ANVIL_CHURN_MODE").as_deref() == Ok("graceful");
+        let until = std::time::Instant::now() + Duration::from_millis(300);
+        while std::time::Instant::now() < until {
+            let _ = anvil_receive(sub, buf.as_mut_ptr() as *mut c_void, SIZE);
+            sleep(Duration::from_millis(5));
+        }
+        if graceful {
+            anvil_sub_destroy(sub);
+            anvil_node_destroy(node);
+            return;
+        }
+        sleep(Duration::from_secs(30)); // the parent kills us
+    }
+
+    struct SendPtr(*mut PubHandle);
+    unsafe impl Send for SendPtr {}
+
+    /// The PLC publishes every 20 ms while ten tongs come and go — five
+    /// leaving gracefully, five killed. The publisher must survive all of it
+    /// (on 09.09.2026 the real PLC died in anvil_publish with `index % 0`
+    /// 2–4 s after the tongs were replaced).
+    #[test]
+    fn a_publisher_survives_subscriber_churn() {
+        let root = std::env::temp_dir().join(format!("anvil-churn-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        isolate(&root);
+        anvil_set_log_level(0);
+
+        let node = anvil_node_create(b"plc\0".as_ptr() as *const c_char);
+        assert!(!node.is_null(), "publisher node");
+        let pub_ = anvil_pub_create(node, TOPIC.as_ptr() as *const c_char, SIZE);
+        assert!(!pub_.is_null(), "publisher");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let sent = Arc::new(AtomicU32::new(0));
+        let failed = Arc::new(AtomicU32::new(0));
+        let publisher = {
+            let (stop, sent, failed) = (stop.clone(), sent.clone(), failed.clone());
+            let p = SendPtr(pub_);
+            std::thread::spawn(move || {
+                let p = p;
+                let mut payload = [0u8; SIZE];
+                let mut n: u32 = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    n = n.wrapping_add(1);
+                    payload[..4].copy_from_slice(&n.to_le_bytes());
+                    if anvil_publish(p.0, payload.as_ptr() as *const c_void, SIZE) == 0 {
+                        sent.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    sleep(Duration::from_millis(20));
+                }
+            })
+        };
+
+        for round in 0..10 {
+            let graceful = round % 2 == 0;
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "churn_tests::child_subscribes", "--ignored"])
+                .env("ANVIL_TEST_ROOT", &root)
+                .env("ANVIL_CHURN_MODE", if graceful { "graceful" } else { "kill" })
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn tongs");
+            sleep(Duration::from_millis(450));
+            if !graceful {
+                child.kill().expect("kill tongs");
+            }
+            let status = child.wait().expect("reap tongs");
+            if graceful {
+                assert!(status.success(), "round {round}: the tongs child failed");
+            }
+            // Keep publishing into the gap before the next tongs appears.
+            sleep(Duration::from_millis(150));
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        publisher.join().expect("the publisher thread must not have died");
+        let (s, f) = (sent.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
+        assert!(s > 100, "the publisher hardly published: sent={s} failed={f}");
+        anvil_pub_destroy(pub_);
+        anvil_node_destroy(node);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    //! Two IEC tasks, one device publisher: the PLC scheduler calls every
+    //! bridge's output scan from EVERY task thread, so `anvil_publish` on
+    //! the same handle runs on two threads at once (#114, 09.09.2026 —
+    //! forgeiec_plc died in iceoryx2's `reclaim`/`allocate` under
+    //! `AnvilDeviceBridge::onOutputScan`, SIGSEGV and SIGILL by turns).
+    use super::*;
+    use std::sync::Arc;
+    use std::thread::sleep;
+
+    struct SendPtr(*mut PubHandle);
+    unsafe impl Send for SendPtr {}
+    unsafe impl Sync for SendPtr {}
+
+    fn isolate(root: &std::path::Path) {
+        let file = root.join("config.toml");
+        std::fs::write(&file, format!("[global]\nroot-path = \"{}/\"\nprefix = \"iox2race_\"\n", root.display())).unwrap();
+        let fp = FilePath::new(file.to_str().unwrap().as_bytes()).unwrap();
+        Config::setup_global_config_from_file(&fp).expect("isolated iceoryx2 config");
+    }
+
+    struct SendSub(*mut SubHandle);
+    unsafe impl Send for SendSub {}
+    unsafe impl Sync for SendSub {}
+
+    /// Like the PLC's device bridge: seven device topics, each with a
+    /// publisher (`Anvil/<dev>`) and a subscriber (`Anvil/<dev>/bridge`),
+    /// scanned by a 20 ms task AND a 200 ms task — every scan publishes on
+    /// all seven and receives from all seven. Fifteen seconds. The handles
+    /// must survive that.
+    #[test]
+    fn the_device_bridge_survives_two_task_threads() {
+        let root = std::env::temp_dir().join(format!("anvil-race-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        isolate(&root);
+        anvil_set_log_level(0);
+        let node = anvil_node_create(b"plc\0".as_ptr() as *const c_char);
+        assert!(!node.is_null());
+        let names = ["Johannisbeere", "Maibeere", "Schaltschrank", "Pfirsich", "Felsenbirne", "Stachelbeere", "Maulbeere"];
+        let sizes = [32usize, 10, 16, 32, 32, 32, 32];
+        let mut pubs = Vec::new();
+        let mut subs = Vec::new();
+        for (n, sz) in names.iter().zip(sizes) {
+            let t = std::ffi::CString::new(format!("Anvil/{n}")).unwrap();
+            let b = std::ffi::CString::new(format!("Anvil/{n}/bridge")).unwrap();
+            let p = anvil_pub_create(node, t.as_ptr(), sz);
+            let s = anvil_sub_create(node, b.as_ptr(), sz);
+            assert!(!p.is_null() && !s.is_null(), "{n}");
+            pubs.push((SendPtr(p), sz));
+            subs.push((SendSub(s), sz));
+        }
+        let pubs = Arc::new(pubs);
+        let subs = Arc::new(subs);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Phase-locked like the scheduler: both tasks count periods from ONE
+        // epoch, so the 20 ms and the 200 ms task fire together every tenth
+        // cycle — the collision the PLC has forty times in eight seconds.
+        // (Relative sleeps drift apart and hide it: that test was green.)
+        let epoch = std::time::Instant::now();
+        let task = |period_ms: u64| {
+            let (pubs, subs, stop) = (pubs.clone(), subs.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                let mut n: u32 = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    n += 1;
+                    let due = epoch + Duration::from_millis(period_ms * u64::from(n));
+                    let now = std::time::Instant::now();
+                    if due > now {
+                        sleep(due - now);
+                    }
+                    for (s, sz) in subs.iter() {
+                        let _ = anvil_receive(s.0, buf.as_mut_ptr() as *mut c_void, *sz);
+                    }
+                    for (p, sz) in pubs.iter() {
+                        let _ = anvil_publish(p.0, buf.as_ptr() as *const c_void, *sz);
+                    }
+                }
+            })
+        };
+        let t0 = task(20);
+        let t1 = task(200);
+        sleep(Duration::from_secs(15));
+        stop.store(true, Ordering::Relaxed);
+        t0.join().expect("task0 thread");
+        t1.join().expect("taskDiag thread");
+        for (p, _) in pubs.iter() {
+            anvil_pub_destroy(p.0);
+        }
+        for (s, _) in subs.iter() {
+            anvil_sub_destroy(s.0);
+        }
+        anvil_node_destroy(node);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
