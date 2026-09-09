@@ -23,6 +23,7 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use iceoryx2::prelude::*;
 use iceoryx2::service::builder::{CustomHeaderMarker, CustomPayloadMarker};
@@ -301,6 +302,47 @@ pub extern "C" fn anvil_get_mismatch_topics(buf: *mut c_char, buflen: usize) -> 
     set.len() as c_int
 }
 
+// ─── Dead-node cleanup: the supervisor's verb ───────────────────────────────
+//
+// Measured 09.09.2026 (#114): after three PLC incarnations 84 `iox2_*`
+// segments sat in /dev/shm while /tmp/iceoryx2 was gone; the next PLC opened
+// a stale connection whose queue head read capacity 0 and died in
+// `anvil_publish` with `index % 0` (SIGILL, panic=abort). Nobody reaped the
+// dead incarnation's resources between spawns — the systemd ExecStartPre only
+// runs at daemon start.
+//
+// iceoryx2 knows which nodes are dead and how to remove exactly their
+// resources. That is the only safe cleanup at runtime: a pattern delete of
+// /dev/shm/iox2_* would tear down the LIVE peers too (the tongs, bellowsd,
+// and — during a switch-over — the PLC being replaced).
+
+/// Remove the stale resources of every node iceoryx2 considers dead, using
+/// `config`. Returns `(cleaned, failed)`.
+pub fn cleanup_dead_nodes_with(config: &Config, timeout: Duration) -> (u64, u64) {
+    let st = Node::<IpcService>::blocking_cleanup_dead_nodes(config, timeout);
+    (st.cleanups, st.failed_cleanups)
+}
+
+/// [`cleanup_dead_nodes_with`] on the global iceoryx2 configuration — the one
+/// every bus peer loads (`/etc/iceoryx2`, see [`anvil_node_create`]).
+pub fn cleanup_dead_nodes(timeout: Duration) -> (u64, u64) {
+    cleanup_dead_nodes_with(Config::global_config(), timeout)
+}
+
+/// C ABI of [`cleanup_dead_nodes`]: returns the number of dead nodes cleaned;
+/// the number of failed cleanups goes to `failed` when non-NULL.
+#[no_mangle]
+pub extern "C" fn anvil_cleanup_dead_nodes(timeout_ms: u32, failed: *mut c_int) -> c_int {
+    let (ok, bad) = cleanup_dead_nodes(Duration::from_millis(u64::from(timeout_ms)));
+    if !failed.is_null() {
+        unsafe { *failed = bad as c_int };
+    }
+    if bad > 0 && debug() >= 1 {
+        eprintln!("Anvil: {bad} dead node(s) could not be cleaned up ({ok} cleaned)");
+    }
+    ok as c_int
+}
+
 // ─── C ABI: node ────────────────────────────────────────────────────────────
 
 /// Create an iceoryx2 node. Returns NULL on failure.
@@ -314,10 +356,11 @@ pub extern "C" fn anvil_get_mismatch_topics(buf: *mut c_char, buflen: usize) -> 
 /// nutzt iceoryx2 direkt); der config-file-Weg deckt alle Peers ohne Code.
 #[no_mangle]
 pub extern "C" fn anvil_node_create(name: *const c_char) -> *mut NodeHandle {
-    // Best-effort: reap stale resources of dead nodes so a recompiled PLC with
-    // a different struct size does not collide with old services. iceoryx2 0.9
-    // cleans dead nodes on node creation; the explicit pass below is a no-op if
-    // unavailable.
+    // No cleanup pass here — until 09.09.2026 a comment promised one that
+    // never existed. Reaping dead nodes is the SUPERVISOR's verb
+    // (`cleanup_dead_nodes` / `anvil_cleanup_dead_nodes` below): anvild runs it
+    // when a PLC incarnation dies and before it spawns the next one. A peer
+    // creating a node must not decide about other peers' resources.
     let nm = unsafe { c_str(name) }.unwrap_or_default();
 
     let mut builder = NodeBuilder::new();
@@ -595,5 +638,96 @@ mod publish_size_tests {
 
         anvil_pub_destroy(publisher);
         anvil_node_destroy(node);
+    }
+}
+
+#[cfg(test)]
+mod supervisor_tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::thread::sleep;
+
+    fn config_at(root: &std::path::Path) -> Config {
+        // iceoryx2 joins its directories onto the root verbatim — the root
+        // needs the trailing separator, as the default "/tmp/iceoryx2/" has.
+        let with_slash = format!("{}/", root.to_str().unwrap());
+        let mut cfg = Config::default();
+        cfg.global
+            .set_root_path(&Path::new(with_slash.as_bytes()).unwrap());
+        // Own prefix too: the global management segment in /dev/shm is named
+        // from the prefix, and the one of a running daemon (other user, 0700)
+        // must never be touched by a test.
+        cfg.global.prefix = FileName::new(b"iox2test_").unwrap();
+        cfg
+    }
+
+    fn dead_nodes(cfg: &Config) -> usize {
+        let mut dead = 0;
+        let _ = Node::<IpcService>::list(cfg, |state| {
+            if matches!(state, NodeState::Dead(_)) {
+                dead += 1;
+            }
+            CallbackProgression::Continue
+        });
+        dead
+    }
+
+    /// The child half: hold a node under ANVIL_TEST_ROOT until killed.
+    /// Run only by `a_killed_node_is_cleaned_up`.
+    #[test]
+    #[ignore = "child of a_killed_node_is_cleaned_up"]
+    fn child_holds_a_node() {
+        let Ok(root) = std::env::var("ANVIL_TEST_ROOT") else { return };
+        let cfg = config_at(std::path::Path::new(&root));
+        anvil_set_log_level(3);
+        let _node = NodeBuilder::new()
+            .config(&cfg)
+            .create::<IpcService>()
+            .expect("child node");
+        sleep(Duration::from_secs(30));
+    }
+
+    /// A PLC incarnation that dies leaves its node behind; the supervisor's
+    /// verb removes it — and only it. Counter-check: before the cleanup
+    /// iceoryx2 reports the node as DEAD, after it no dead node remains and
+    /// the count says 1.
+    #[test]
+    fn a_killed_node_is_cleaned_up() {
+        let root = std::env::temp_dir().join(format!("anvil-supervisor-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let cfg = config_at(&root);
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor_tests::child_holds_a_node", "--ignored"])
+            .env("ANVIL_TEST_ROOT", &root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+
+        // Wait until the child's node exists (its details land under <root>/nodes).
+        let nodes_dir = root.join("nodes");
+        let mut seen = false;
+        for _ in 0..100 {
+            if nodes_dir.read_dir().map(|d| d.count() > 0).unwrap_or(false) {
+                seen = true;
+                break;
+            }
+            sleep(Duration::from_millis(50));
+        }
+        assert!(seen, "the child never registered a node under {}", nodes_dir.display());
+        assert_eq!(dead_nodes(&cfg), 0, "a living node is not dead");
+
+        child.kill().expect("kill child");
+        child.wait().expect("reap child");
+
+        assert_eq!(dead_nodes(&cfg), 1, "after SIGKILL iceoryx2 must see ONE dead node");
+        let (cleaned, failed) = cleanup_dead_nodes_with(&cfg, Duration::from_secs(2));
+        assert_eq!((cleaned, failed), (1, 0));
+        assert_eq!(dead_nodes(&cfg), 0, "the dead node's resources are gone");
+        // Idempotent: nothing left to reap.
+        assert_eq!(cleanup_dead_nodes_with(&cfg, Duration::from_secs(1)), (0, 0));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

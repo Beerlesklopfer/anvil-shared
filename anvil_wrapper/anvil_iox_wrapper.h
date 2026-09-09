@@ -113,6 +113,19 @@ void anvil_set_log_level_from_env(void);
 void anvil_set_log_level(int level);
 
 /*
+ * The supervisor's verb (#114, 2026-09-09): remove the stale resources of
+ * every iceoryx2 node that is DEAD — a crashed PLC incarnation — and of
+ * nothing else. Live peers are untouched, so it is safe during a switch-over.
+ * anvild calls it when a PLC exits unexpectedly and before every spawn.
+ * Returns the number of dead nodes cleaned; *failed (if non-NULL) receives the
+ * number that could not be cleaned within timeout_ms.
+ * Never replace this by a pattern delete of /dev/shm/iox2_* at runtime: that
+ * tears down the live peers too (measured: 84 stale segments after three PLC
+ * incarnations, the next one died in anvil_publish on a zero-capacity queue).
+ */
+int anvil_cleanup_dead_nodes(uint32_t timeout_ms, int *failed);
+
+/*
  * Build-info string baked at wrapper compile time.
  *
  * Format: "<date> <time>[ git:<sha>]" — date+time are __DATE__/__TIME__
