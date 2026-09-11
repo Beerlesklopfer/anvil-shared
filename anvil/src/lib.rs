@@ -19,6 +19,15 @@
 //! caller; iceoryx2 ports are used from the calling thread (the runtime drives
 //! one node per process). No locking is added here.
 
+// ── C-ABI-Funktionen sind `unsafe`, und ihre Ruempfe bleiben es Zeile fuer Zeile ──
+//
+// Clippy (`not_unsafe_ptr_arg_deref`, deny) hielt die 12 Zeigerfunktionen an: eine
+// oeffentliche Funktion, die einen rohen Zeiger dereferenziert, MUSS `unsafe` sein.
+// Fuer C-Aufrufer aendert sich nichts. Damit die feinen `unsafe {}`-Bloecke im
+// Rumpf nicht als "unused" fallen (Edition 2021), gilt hier `unsafe_op_in_unsafe_fn`:
+// jede Zeile, die den Zeiger anfasst, bleibt als solche markiert.
+#![warn(unsafe_op_in_unsafe_fn)]
+
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
@@ -179,7 +188,9 @@ unsafe fn c_str(p: *const c_char) -> Option<String> {
     if p.is_null() {
         return None;
     }
-    Some(CStr::from_ptr(p).to_string_lossy().into_owned())
+    // SAFETY: nicht null (oben geprueft); dass `p` nullterminiert ist, sichert der
+    // Aufrufer zu — das ist der Vertrag jeder `unsafe`-Funktion dieser Datei.
+    Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
 }
 
 /// The `"Anvil"` FixedSize payload `TypeDetail` for a given struct size.
@@ -357,8 +368,11 @@ pub extern "C" fn anvil_wrapper_build_info() -> *const c_char {
 
 /// Comma-separate the mismatch topics into `buf` (truncated to `buflen-1`).
 /// Returns the number of distinct topics. `buf=NULL`/`buflen=0` → count only.
+/// # Safety
+/// C-ABI: `buf` muss null sein oder auf `buflen` beschreibbare Bytes zeigen.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_get_mismatch_topics(buf: *mut c_char, buflen: usize) -> c_int {
+pub unsafe extern "C" fn anvil_get_mismatch_topics(buf: *mut c_char, buflen: usize) -> c_int {
     let set = match MISMATCH_TOPICS.lock() {
         Ok(s) => s,
         Err(_) => return 0,
@@ -404,8 +418,11 @@ pub fn cleanup_dead_nodes(timeout: Duration) -> (u64, u64) {
 
 /// C ABI of [`cleanup_dead_nodes`]: returns the number of dead nodes cleaned;
 /// the number of failed cleanups goes to `failed` when non-NULL.
+/// # Safety
+/// C-ABI: `failed` muss null sein oder auf ein beschreibbares `c_int` zeigen.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_cleanup_dead_nodes(timeout_ms: u32, failed: *mut c_int) -> c_int {
+pub unsafe extern "C" fn anvil_cleanup_dead_nodes(timeout_ms: u32, failed: *mut c_int) -> c_int {
     let (ok, bad) = cleanup_dead_nodes(Duration::from_millis(u64::from(timeout_ms)));
     if !failed.is_null() {
         unsafe { *failed = bad as c_int };
@@ -426,8 +443,11 @@ impl Drop for Leave<'_> {
 
 /// How often another thread had to wait for this publisher — 0 means the
 /// callers never raced. Diagnostics and tests.
+/// # Safety
+/// C-ABI: `pub_` muss null sein oder ein lebendes Handle aus `anvil_pub_create` sein.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_pub_contentions(pub_: *mut PubHandle) -> u64 {
+pub unsafe extern "C" fn anvil_pub_contentions(pub_: *mut PubHandle) -> u64 {
     if pub_.is_null() {
         return 0;
     }
@@ -435,8 +455,11 @@ pub extern "C" fn anvil_pub_contentions(pub_: *mut PubHandle) -> u64 {
 }
 
 /// Same for a subscriber.
+/// # Safety
+/// C-ABI: `sub` muss null sein oder ein lebendes Handle aus `anvil_sub_create` sein.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_sub_contentions(sub: *mut SubHandle) -> u64 {
+pub unsafe extern "C" fn anvil_sub_contentions(sub: *mut SubHandle) -> u64 {
     if sub.is_null() {
         return 0;
     }
@@ -454,8 +477,11 @@ pub extern "C" fn anvil_sub_contentions(sub: *mut SubHandle) -> u64 {
 /// OS-globalen Config-Pfad legt — Windows `C:\ProgramData\iceoryx2`, Linux/macOS
 /// `/etc/iceoryx2`. Ein libanvil-Code-Override erreichte hearth nicht (hearth
 /// nutzt iceoryx2 direkt); der config-file-Weg deckt alle Peers ohne Code.
+/// # Safety
+/// C-ABI: `name` muss null sein oder auf eine nullterminierte Zeichenkette zeigen.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_node_create(name: *const c_char) -> *mut NodeHandle {
+pub unsafe extern "C" fn anvil_node_create(name: *const c_char) -> *mut NodeHandle {
     // No cleanup pass here — until 09.09.2026 a comment promised one that
     // never existed. Reaping dead nodes is the SUPERVISOR's verb
     // (`cleanup_dead_nodes` / `anvil_cleanup_dead_nodes` below): anvild runs it
@@ -481,8 +507,11 @@ pub extern "C" fn anvil_node_create(name: *const c_char) -> *mut NodeHandle {
 }
 
 /// Destroy a node and release its resources.
+/// # Safety
+/// C-ABI: `node` muss null sein oder ein Handle aus `anvil_node_create` sein, das danach nicht mehr benutzt wird.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_node_destroy(node: *mut NodeHandle) {
+pub unsafe extern "C" fn anvil_node_destroy(node: *mut NodeHandle) {
     if node.is_null() {
         return;
     }
@@ -493,8 +522,11 @@ pub extern "C" fn anvil_node_destroy(node: *mut NodeHandle) {
 // ─── C ABI: publisher ───────────────────────────────────────────────────────
 
 /// Create a publisher on `service_name` with the given max payload size.
+/// # Safety
+/// C-ABI: `node` muss ein lebendes Handle aus `anvil_node_create` sein, `service_name` null oder nullterminiert.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_pub_create(
+pub unsafe extern "C" fn anvil_pub_create(
     node: *mut NodeHandle,
     service_name: *const c_char,
     payload_size: usize,
@@ -532,8 +564,11 @@ pub extern "C" fn anvil_pub_create(
 }
 
 /// Destroy a publisher.
+/// # Safety
+/// C-ABI: `pub_` muss null sein oder ein Handle aus `anvil_pub_create` sein, das danach nicht mehr benutzt wird.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_pub_destroy(pub_: *mut PubHandle) {
+pub unsafe extern "C" fn anvil_pub_destroy(pub_: *mut PubHandle) {
     if pub_.is_null() {
         return;
     }
@@ -545,8 +580,11 @@ pub extern "C" fn anvil_pub_destroy(pub_: *mut PubHandle) {
 /// `size` MUSS der `payload_size` entsprechen, mit der der Dienst angelegt
 /// wurde. Ist es groesser, wird NICHT abgeschnitten, sondern abgelehnt —
 /// siehe unten.
+/// # Safety
+/// C-ABI: `pub_` muss ein lebendes Handle aus `anvil_pub_create` sein, `data` muss auf `size` lesbare Bytes zeigen.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_publish(pub_: *mut PubHandle, data: *const c_void, size: usize) -> c_int {
+pub unsafe extern "C" fn anvil_publish(pub_: *mut PubHandle, data: *const c_void, size: usize) -> c_int {
     if pub_.is_null() || data.is_null() || size == 0 {
         return -1;
     }
@@ -619,8 +657,11 @@ pub extern "C" fn anvil_publish(pub_: *mut PubHandle, data: *const c_void, size:
 // ─── C ABI: subscriber ──────────────────────────────────────────────────────
 
 /// Create a subscriber on `service_name` with the given max payload size.
+/// # Safety
+/// C-ABI: `node` muss ein lebendes Handle aus `anvil_node_create` sein, `service_name` null oder nullterminiert.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_sub_create(
+pub unsafe extern "C" fn anvil_sub_create(
     node: *mut NodeHandle,
     service_name: *const c_char,
     payload_size: usize,
@@ -658,8 +699,11 @@ pub extern "C" fn anvil_sub_create(
 }
 
 /// Destroy a subscriber.
+/// # Safety
+/// C-ABI: `sub` muss null sein oder ein Handle aus `anvil_sub_create` sein, das danach nicht mehr benutzt wird.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_sub_destroy(sub: *mut SubHandle) {
+pub unsafe extern "C" fn anvil_sub_destroy(sub: *mut SubHandle) {
     if sub.is_null() {
         return;
     }
@@ -668,8 +712,11 @@ pub extern "C" fn anvil_sub_destroy(sub: *mut SubHandle) {
 
 /// Receive the next sample, copy up to `size` bytes into `buf`.
 /// Returns 0 if a sample was received, -1 if none available.
+/// # Safety
+/// C-ABI: `sub` muss ein lebendes Handle aus `anvil_sub_create` sein, `buf` muss auf `size` beschreibbare Bytes zeigen.
+/// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub extern "C" fn anvil_receive(sub: *mut SubHandle, buf: *mut c_void, size: usize) -> c_int {
+pub unsafe extern "C" fn anvil_receive(sub: *mut SubHandle, buf: *mut c_void, size: usize) -> c_int {
     if sub.is_null() || buf.is_null() || size == 0 {
         return -1;
     }
@@ -715,7 +762,7 @@ mod publish_size_tests {
     fn oversized_publish_is_rejected_not_truncated() {
         anvil_set_debug(1);   // sonst schweigt der Fehlerpfad
         let node_name = CString::new("anvil-test-oversize").unwrap();
-        let node = anvil_node_create(node_name.as_ptr());
+        let node = unsafe { anvil_node_create(node_name.as_ptr()) };
         // NICHT ueberspringen und gruen melden. Ein Test, der besteht, ohne
         // etwas geprueft zu haben, ist schlimmer als keiner: er stellt eine
         // Zusicherung aus, die er nicht deckt. Genau deshalb traegt dieser
@@ -725,7 +772,7 @@ mod publish_size_tests {
             "no iceoryx2 node — this test cannot verify anything in this \
              environment. Do NOT read a pass as proof.");
         let topic = CString::new("Anvil/test/oversize").unwrap();
-        let publisher = anvil_pub_create(node, topic.as_ptr(), 16);
+        let publisher = unsafe { anvil_pub_create(node, topic.as_ptr(), 16) };
         assert!(!publisher.is_null(),
             "no publisher — nothing could be verified here");
 
@@ -733,19 +780,19 @@ mod publish_size_tests {
         let too_big = [0u8; 17];
 
         assert_eq!(
-            anvil_publish(publisher, fits.as_ptr() as *const c_void, fits.len()),
+            unsafe { anvil_publish(publisher, fits.as_ptr() as *const c_void, fits.len()) },
             0,
             "a payload of exactly payload_size must be accepted"
         );
         assert_eq!(
-            anvil_publish(publisher, too_big.as_ptr() as *const c_void, too_big.len()),
+            unsafe { anvil_publish(publisher, too_big.as_ptr() as *const c_void, too_big.len()) },
             -1,
             "a payload larger than payload_size must be REJECTED — silently \
              truncating it and reporting success is the bug this test guards"
         );
 
-        anvil_pub_destroy(publisher);
-        anvil_node_destroy(node);
+        unsafe { anvil_pub_destroy(publisher) };
+        unsafe { anvil_node_destroy(node) };
     }
 }
 
@@ -877,20 +924,20 @@ mod churn_tests {
     fn child_subscribes() {
         let Ok(root) = std::env::var("ANVIL_TEST_ROOT") else { return };
         isolate(std::path::Path::new(&root));
-        let node = anvil_node_create(b"tongs\0".as_ptr() as *const c_char);
+        let node = unsafe { anvil_node_create(b"tongs\0".as_ptr() as *const c_char) };
         assert!(!node.is_null());
-        let sub = anvil_sub_create(node, TOPIC.as_ptr() as *const c_char, SIZE);
+        let sub = unsafe { anvil_sub_create(node, TOPIC.as_ptr() as *const c_char, SIZE) };
         assert!(!sub.is_null());
         let mut buf = [0u8; SIZE];
         let graceful = std::env::var("ANVIL_CHURN_MODE").as_deref() == Ok("graceful");
         let until = std::time::Instant::now() + Duration::from_millis(300);
         while std::time::Instant::now() < until {
-            let _ = anvil_receive(sub, buf.as_mut_ptr() as *mut c_void, SIZE);
+            let _ = unsafe { anvil_receive(sub, buf.as_mut_ptr() as *mut c_void, SIZE) };
             sleep(Duration::from_millis(5));
         }
         if graceful {
-            anvil_sub_destroy(sub);
-            anvil_node_destroy(node);
+            unsafe { anvil_sub_destroy(sub) };
+            unsafe { anvil_node_destroy(node) };
             return;
         }
         sleep(Duration::from_secs(30)); // the parent kills us
@@ -910,9 +957,9 @@ mod churn_tests {
         isolate(&root);
         anvil_set_log_level(0);
 
-        let node = anvil_node_create(b"plc\0".as_ptr() as *const c_char);
+        let node = unsafe { anvil_node_create(b"plc\0".as_ptr() as *const c_char) };
         assert!(!node.is_null(), "publisher node");
-        let pub_ = anvil_pub_create(node, TOPIC.as_ptr() as *const c_char, SIZE);
+        let pub_ = unsafe { anvil_pub_create(node, TOPIC.as_ptr() as *const c_char, SIZE) };
         assert!(!pub_.is_null(), "publisher");
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -928,7 +975,7 @@ mod churn_tests {
                 while !stop.load(Ordering::Relaxed) {
                     n = n.wrapping_add(1);
                     payload[..4].copy_from_slice(&n.to_le_bytes());
-                    if anvil_publish(p.0, payload.as_ptr() as *const c_void, SIZE) == 0 {
+                    if unsafe { anvil_publish(p.0, payload.as_ptr() as *const c_void, SIZE) } == 0 {
                         sent.fetch_add(1, Ordering::Relaxed);
                     } else {
                         failed.fetch_add(1, Ordering::Relaxed);
@@ -964,8 +1011,8 @@ mod churn_tests {
         publisher.join().expect("the publisher thread must not have died");
         let (s, f) = (sent.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
         assert!(s > 100, "the publisher hardly published: sent={s} failed={f}");
-        anvil_pub_destroy(pub_);
-        anvil_node_destroy(node);
+        unsafe { anvil_pub_destroy(pub_) };
+        unsafe { anvil_node_destroy(node) };
         let _ = std::fs::remove_dir_all(&root);
     }
 }
@@ -1007,7 +1054,7 @@ mod race_tests {
         std::fs::create_dir_all(&root).unwrap();
         isolate(&root);
         anvil_set_log_level(0);
-        let node = anvil_node_create(b"plc\0".as_ptr() as *const c_char);
+        let node = unsafe { anvil_node_create(b"plc\0".as_ptr() as *const c_char) };
         assert!(!node.is_null());
         let names = ["Johannisbeere", "Maibeere", "Schaltschrank", "Pfirsich", "Felsenbirne", "Stachelbeere", "Maulbeere"];
         let sizes = [32usize, 10, 16, 32, 32, 32, 32];
@@ -1016,8 +1063,8 @@ mod race_tests {
         for (n, sz) in names.iter().zip(sizes) {
             let t = std::ffi::CString::new(format!("Anvil/{n}")).unwrap();
             let b = std::ffi::CString::new(format!("Anvil/{n}/bridge")).unwrap();
-            let p = anvil_pub_create(node, t.as_ptr(), sz);
-            let s = anvil_sub_create(node, b.as_ptr(), sz);
+            let p = unsafe { anvil_pub_create(node, t.as_ptr(), sz) };
+            let s = unsafe { anvil_sub_create(node, b.as_ptr(), sz) };
             assert!(!p.is_null() && !s.is_null(), "{n}");
             pubs.push((SendPtr(p), sz));
             subs.push((SendSub(s), sz));
@@ -1043,10 +1090,10 @@ mod race_tests {
                         sleep(due - now);
                     }
                     for (s, sz) in subs.iter() {
-                        let _ = anvil_receive(s.0, buf.as_mut_ptr() as *mut c_void, *sz);
+                        let _ = unsafe { anvil_receive(s.0, buf.as_mut_ptr() as *mut c_void, *sz) };
                     }
                     for (p, sz) in pubs.iter() {
-                        let _ = anvil_publish(p.0, buf.as_ptr() as *const c_void, *sz);
+                        let _ = unsafe { anvil_publish(p.0, buf.as_ptr() as *const c_void, *sz) };
                     }
                 }
             })
@@ -1060,16 +1107,16 @@ mod race_tests {
         // The trace fires under exactly this pattern: at least one handle
         // saw a second thread waiting (phase-locked tasks collide every
         // tenth cycle). Counter-check below: a single thread sees none.
-        let contentions: u64 = pubs.iter().map(|(p, _)| anvil_pub_contentions(p.0)).sum::<u64>()
-            + subs.iter().map(|(s, _)| anvil_sub_contentions(s.0)).sum::<u64>();
+        let contentions: u64 = pubs.iter().map(|(p, _)| unsafe { anvil_pub_contentions(p.0) }).sum::<u64>()
+            + subs.iter().map(|(s, _)| unsafe { anvil_sub_contentions(s.0) }).sum::<u64>();
         assert!(contentions > 0, "two phase-locked tasks must contend at least once");
         for (p, _) in pubs.iter() {
-            anvil_pub_destroy(p.0);
+            unsafe { anvil_pub_destroy(p.0) };
         }
         for (s, _) in subs.iter() {
-            anvil_sub_destroy(s.0);
+            unsafe { anvil_sub_destroy(s.0) };
         }
-        anvil_node_destroy(node);
+        unsafe { anvil_node_destroy(node) };
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1080,17 +1127,17 @@ mod race_tests {
         let root = std::env::temp_dir().join(format!("anvil-race1-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
         isolate(&root);
-        let node = anvil_node_create(b"plc1\0".as_ptr() as *const c_char);
+        let node = unsafe { anvil_node_create(b"plc1\0".as_ptr() as *const c_char) };
         assert!(!node.is_null());
-        let p = anvil_pub_create(node, b"Anvil/Solo\0".as_ptr() as *const c_char, 8);
+        let p = unsafe { anvil_pub_create(node, b"Anvil/Solo\0".as_ptr() as *const c_char, 8) };
         assert!(!p.is_null());
         let payload = [0u8; 8];
         for _ in 0..500 {
-            let _ = anvil_publish(p, payload.as_ptr() as *const c_void, 8);
+            let _ = unsafe { anvil_publish(p, payload.as_ptr() as *const c_void, 8) };
         }
-        assert_eq!(anvil_pub_contentions(p), 0);
-        anvil_pub_destroy(p);
-        anvil_node_destroy(node);
+        assert_eq!(unsafe { anvil_pub_contentions(p) }, 0);
+        unsafe { anvil_pub_destroy(p) };
+        unsafe { anvil_node_destroy(node) };
         let _ = std::fs::remove_dir_all(&root);
     }
 }
