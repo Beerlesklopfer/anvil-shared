@@ -46,16 +46,10 @@ type AnvilService = iceoryx2::service::port_factory::publish_subscribe::PortFact
     [CustomPayloadMarker],
     CustomHeaderMarker,
 >;
-type AnvilPublisher = iceoryx2::port::publisher::Publisher<
-    IpcService,
-    [CustomPayloadMarker],
-    CustomHeaderMarker,
->;
-type AnvilSubscriber = iceoryx2::port::subscriber::Subscriber<
-    IpcService,
-    [CustomPayloadMarker],
-    CustomHeaderMarker,
->;
+type AnvilPublisher =
+    iceoryx2::port::publisher::Publisher<IpcService, [CustomPayloadMarker], CustomHeaderMarker>;
+type AnvilSubscriber =
+    iceoryx2::port::subscriber::Subscriber<IpcService, [CustomPayloadMarker], CustomHeaderMarker>;
 
 // ─── Opaque handles (Box'd, handed to C as raw pointers) ────────────────────
 
@@ -346,11 +340,7 @@ pub extern "C" fn anvil_set_log_level(level: c_int) {
 fn build_info_str() -> &'static str {
     // Version + git sha (set via ANVIL_WRAPPER_GIT_SHA at build time, else
     // "unknown"). Two processes sharing a topic compare these to spot skew.
-    concat!(
-        "anvil-rs ",
-        env!("CARGO_PKG_VERSION"),
-        " git:",
-    )
+    concat!("anvil-rs ", env!("CARGO_PKG_VERSION"), " git:",)
 }
 
 /// Build-info string (NUL-terminated, static) for cross-process skew checks.
@@ -584,7 +574,11 @@ pub unsafe extern "C" fn anvil_pub_destroy(pub_: *mut PubHandle) {
 /// C-ABI: `pub_` muss ein lebendes Handle aus `anvil_pub_create` sein, `data` muss auf `size` lesbare Bytes zeigen.
 /// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub unsafe extern "C" fn anvil_publish(pub_: *mut PubHandle, data: *const c_void, size: usize) -> c_int {
+pub unsafe extern "C" fn anvil_publish(
+    pub_: *mut PubHandle,
+    data: *const c_void,
+    size: usize,
+) -> c_int {
     if pub_.is_null() || data.is_null() || size == 0 {
         return -1;
     }
@@ -716,7 +710,11 @@ pub unsafe extern "C" fn anvil_sub_destroy(sub: *mut SubHandle) {
 /// C-ABI: `sub` muss ein lebendes Handle aus `anvil_sub_create` sein, `buf` muss auf `size` beschreibbare Bytes zeigen.
 /// Null wird abgefangen; alles andere kann der Aufrufer nur selbst zusichern.
 #[no_mangle]
-pub unsafe extern "C" fn anvil_receive(sub: *mut SubHandle, buf: *mut c_void, size: usize) -> c_int {
+pub unsafe extern "C" fn anvil_receive(
+    sub: *mut SubHandle,
+    buf: *mut c_void,
+    size: usize,
+) -> c_int {
     if sub.is_null() || buf.is_null() || size == 0 {
         return -1;
     }
@@ -760,7 +758,7 @@ mod publish_size_tests {
                 blacksmith-eigene Segmente in /dev/shm). Lauf: \
                 cargo test -p anvil -- --ignored"]
     fn oversized_publish_is_rejected_not_truncated() {
-        anvil_set_debug(1);   // sonst schweigt der Fehlerpfad
+        anvil_set_debug(1); // sonst schweigt der Fehlerpfad
         let node_name = CString::new("anvil-test-oversize").unwrap();
         let node = unsafe { anvil_node_create(node_name.as_ptr()) };
         // NICHT ueberspringen und gruen melden. Ein Test, der besteht, ohne
@@ -768,13 +766,17 @@ mod publish_size_tests {
         // Zusicherung aus, die er nicht deckt. Genau deshalb traegt dieser
         // Test ein #[ignore] — er laeuft nur, wenn ihn jemand ausdruecklich
         // anfordert, und dann gibt er ein Urteil ab.
-        assert!(!node.is_null(),
+        assert!(
+            !node.is_null(),
             "no iceoryx2 node — this test cannot verify anything in this \
-             environment. Do NOT read a pass as proof.");
+             environment. Do NOT read a pass as proof."
+        );
         let topic = CString::new("Anvil/test/oversize").unwrap();
         let publisher = unsafe { anvil_pub_create(node, topic.as_ptr(), 16) };
-        assert!(!publisher.is_null(),
-            "no publisher — nothing could be verified here");
+        assert!(
+            !publisher.is_null(),
+            "no publisher — nothing could be verified here"
+        );
 
         let fits = [0u8; 16];
         let too_big = [0u8; 17];
@@ -832,7 +834,9 @@ mod supervisor_tests {
     #[test]
     #[ignore = "child of a_killed_node_is_cleaned_up"]
     fn child_holds_a_node() {
-        let Ok(root) = std::env::var("ANVIL_TEST_ROOT") else { return };
+        let Ok(root) = std::env::var("ANVIL_TEST_ROOT") else {
+            return;
+        };
         let cfg = config_at(std::path::Path::new(&root));
         anvil_set_log_level(3);
         let _node = NodeBuilder::new()
@@ -853,7 +857,11 @@ mod supervisor_tests {
         let cfg = config_at(&root);
 
         let mut child = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "supervisor_tests::child_holds_a_node", "--ignored"])
+            .args([
+                "--exact",
+                "supervisor_tests::child_holds_a_node",
+                "--ignored",
+            ])
             .env("ANVIL_TEST_ROOT", &root)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -870,18 +878,29 @@ mod supervisor_tests {
             }
             sleep(Duration::from_millis(50));
         }
-        assert!(seen, "the child never registered a node under {}", nodes_dir.display());
+        assert!(
+            seen,
+            "the child never registered a node under {}",
+            nodes_dir.display()
+        );
         assert_eq!(dead_nodes(&cfg), 0, "a living node is not dead");
 
         child.kill().expect("kill child");
         child.wait().expect("reap child");
 
-        assert_eq!(dead_nodes(&cfg), 1, "after SIGKILL iceoryx2 must see ONE dead node");
+        assert_eq!(
+            dead_nodes(&cfg),
+            1,
+            "after SIGKILL iceoryx2 must see ONE dead node"
+        );
         let (cleaned, failed) = cleanup_dead_nodes_with(&cfg, Duration::from_secs(2));
         assert_eq!((cleaned, failed), (1, 0));
         assert_eq!(dead_nodes(&cfg), 0, "the dead node's resources are gone");
         // Idempotent: nothing left to reap.
-        assert_eq!(cleanup_dead_nodes_with(&cfg, Duration::from_secs(1)), (0, 0));
+        assert_eq!(
+            cleanup_dead_nodes_with(&cfg, Duration::from_secs(1)),
+            (0, 0)
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -922,7 +941,9 @@ mod churn_tests {
     #[test]
     #[ignore = "child of a_publisher_survives_subscriber_churn"]
     fn child_subscribes() {
-        let Ok(root) = std::env::var("ANVIL_TEST_ROOT") else { return };
+        let Ok(root) = std::env::var("ANVIL_TEST_ROOT") else {
+            return;
+        };
         isolate(std::path::Path::new(&root));
         let node = unsafe { anvil_node_create(b"tongs\0".as_ptr() as *const c_char) };
         assert!(!node.is_null());
@@ -990,7 +1011,10 @@ mod churn_tests {
             let mut child = Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "churn_tests::child_subscribes", "--ignored"])
                 .env("ANVIL_TEST_ROOT", &root)
-                .env("ANVIL_CHURN_MODE", if graceful { "graceful" } else { "kill" })
+                .env(
+                    "ANVIL_CHURN_MODE",
+                    if graceful { "graceful" } else { "kill" },
+                )
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -1008,9 +1032,14 @@ mod churn_tests {
         }
 
         stop.store(true, Ordering::Relaxed);
-        publisher.join().expect("the publisher thread must not have died");
+        publisher
+            .join()
+            .expect("the publisher thread must not have died");
         let (s, f) = (sent.load(Ordering::Relaxed), failed.load(Ordering::Relaxed));
-        assert!(s > 100, "the publisher hardly published: sent={s} failed={f}");
+        assert!(
+            s > 100,
+            "the publisher hardly published: sent={s} failed={f}"
+        );
         unsafe { anvil_pub_destroy(pub_) };
         unsafe { anvil_node_destroy(node) };
         let _ = std::fs::remove_dir_all(&root);
@@ -1034,7 +1063,14 @@ mod race_tests {
 
     fn isolate(root: &std::path::Path) {
         let file = root.join("config.toml");
-        std::fs::write(&file, format!("[global]\nroot-path = \"{}/\"\nprefix = \"iox2race_\"\n", root.display())).unwrap();
+        std::fs::write(
+            &file,
+            format!(
+                "[global]\nroot-path = \"{}/\"\nprefix = \"iox2race_\"\n",
+                root.display()
+            ),
+        )
+        .unwrap();
         let fp = FilePath::new(file.to_str().unwrap().as_bytes()).unwrap();
         Config::setup_global_config_from_file(&fp).expect("isolated iceoryx2 config");
     }
@@ -1056,7 +1092,15 @@ mod race_tests {
         anvil_set_log_level(0);
         let node = unsafe { anvil_node_create(b"plc\0".as_ptr() as *const c_char) };
         assert!(!node.is_null());
-        let names = ["Johannisbeere", "Maibeere", "Schaltschrank", "Pfirsich", "Felsenbirne", "Stachelbeere", "Maulbeere"];
+        let names = [
+            "Johannisbeere",
+            "Maibeere",
+            "Schaltschrank",
+            "Pfirsich",
+            "Felsenbirne",
+            "Stachelbeere",
+            "Maulbeere",
+        ];
         let sizes = [32usize, 10, 16, 32, 32, 32, 32];
         let mut pubs = Vec::new();
         let mut subs = Vec::new();
@@ -1107,9 +1151,18 @@ mod race_tests {
         // The trace fires under exactly this pattern: at least one handle
         // saw a second thread waiting (phase-locked tasks collide every
         // tenth cycle). Counter-check below: a single thread sees none.
-        let contentions: u64 = pubs.iter().map(|(p, _)| unsafe { anvil_pub_contentions(p.0) }).sum::<u64>()
-            + subs.iter().map(|(s, _)| unsafe { anvil_sub_contentions(s.0) }).sum::<u64>();
-        assert!(contentions > 0, "two phase-locked tasks must contend at least once");
+        let contentions: u64 = pubs
+            .iter()
+            .map(|(p, _)| unsafe { anvil_pub_contentions(p.0) })
+            .sum::<u64>()
+            + subs
+                .iter()
+                .map(|(s, _)| unsafe { anvil_sub_contentions(s.0) })
+                .sum::<u64>();
+        assert!(
+            contentions > 0,
+            "two phase-locked tasks must contend at least once"
+        );
         for (p, _) in pubs.iter() {
             unsafe { anvil_pub_destroy(p.0) };
         }

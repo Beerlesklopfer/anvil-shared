@@ -21,14 +21,20 @@ fn cmake_rechnet_dasselbe() {
 
     // Ein Header mit allem, was die Normalisierung treffen muss.
     let hdr = dir.join("probe.h");
-    std::fs::write(&hdr, concat!(
-        "/* Blockkommentar\n   ueber Zeilen */\n",
-        "int  anvil_publish( unsigned int  id );  // Zeilenkommentar\n",
-        "\t/*noch einer*/  int anvil_take(void);\n",
-    )).unwrap();
+    std::fs::write(
+        &hdr,
+        concat!(
+            "/* Blockkommentar\n   ueber Zeilen */\n",
+            "int  anvil_publish( unsigned int  id );  // Zeilenkommentar\n",
+            "\t/*noch einer*/  int anvil_take(void);\n",
+        ),
+    )
+    .unwrap();
 
     let script = dir.join("abi.cmake");
-    std::fs::write(&script, r#"
+    std::fs::write(
+        &script,
+        r#"
 file(READ "${HDR}" src)
 string(REGEX REPLACE "/\\*([^*]|\\*[^/])*\\*/" "" src "${src}")
 string(REGEX REPLACE "//[^\n]*" "" src "${src}")
@@ -36,16 +42,22 @@ string(REGEX REPLACE "[ \t\r\n]" "" src "${src}")
 string(SHA256 h "${src}")
 string(SUBSTRING "${h}" 0 16 h16)
 message("${h16}")
-"#).unwrap();
+"#,
+    )
+    .unwrap();
 
     let out = Command::new("cmake")
         .arg(format!("-DHDR={}", hdr.display()))
-        .arg("-P").arg(&script)
-        .output().expect("cmake -P");
+        .arg("-P")
+        .arg(&script)
+        .output()
+        .expect("cmake -P");
     let von_cmake = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let von_uns = anvil_abi::abi_id(&std::fs::read(&hdr).unwrap());
 
-    assert_eq!(von_cmake, von_uns,
+    assert_eq!(
+        von_cmake, von_uns,
         "CMake und Rust rechnen verschiedene ABI-Kennungen — \
-         genau das darf nicht passieren");
+         genau das darf nicht passieren"
+    );
 }

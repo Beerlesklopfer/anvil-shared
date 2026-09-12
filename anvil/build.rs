@@ -43,12 +43,15 @@ fn main() {
     // /usr/include/forgeiec zeigt auf core/anvil_wrapper/ — die Fassung, gegen
     // die der erzeugte PLC-Makefile wirklich uebersetzt.
     let candidates = [
-        manifest.parent().map(|p| p.join("anvil_wrapper/anvil_iox_wrapper.h")),
+        manifest
+            .parent()
+            .map(|p| p.join("anvil_wrapper/anvil_iox_wrapper.h")),
         Some(PathBuf::from("/usr/include/forgeiec/anvil_iox_wrapper.h")),
     ];
     let header = candidates.into_iter().flatten().find(|p| p.is_file());
 
-    let abi = header.as_deref()
+    let abi = header
+        .as_deref()
         .and_then(anvil_abi::abi_id_of_file)
         .unwrap_or_else(|| "unknown".to_string());
     println!("cargo:rustc-env=ANVIL_WRAPPER_GIT_SHA={abi}");
