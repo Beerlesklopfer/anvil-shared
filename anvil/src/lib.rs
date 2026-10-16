@@ -196,10 +196,18 @@ unsafe fn c_str(p: *const c_char) -> Option<String> {
 /// real `u8`/FixedSize detail (correct shape: alignment 1) and patch
 /// `type_name` + `size` through serde.
 fn anvil_payload_type(size: usize) -> TypeDetail {
+    payload_type_named("Anvil", size)
+}
+
+/// Dieselbe Bauform unter anderem Typnamen. Der Tongs-Bus ([`bus`]) faehrt
+/// `"AnvilBus"`, damit ein Peer, der versehentlich denselben Dienstnamen mit
+/// dem Prozessabbild-Typ oeffnet, abgewiesen wird statt Rahmen als Struct zu
+/// lesen.
+fn payload_type_named(name: &str, size: usize) -> TypeDetail {
     let template = TypeDetail::new::<u8>(TypeVariant::FixedSize);
     let patched = (|| -> Option<TypeDetail> {
         let mut v = serde_json::to_value(&template).ok()?;
-        v["type_name"] = serde_json::Value::String("Anvil".to_string());
+        v["type_name"] = serde_json::Value::String(name.to_string());
         v["size"] = serde_json::json!(size.max(1));
         serde_json::from_value(v).ok()
     })();
@@ -255,6 +263,8 @@ fn open_anvil_service(
         }
     }
 }
+
+pub mod bus;
 
 // ─── C ABI: always-defined (no iceoryx2 needed) ─────────────────────────────
 
