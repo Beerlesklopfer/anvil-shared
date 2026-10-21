@@ -763,9 +763,9 @@ mod publish_size_tests {
     /// die es damals nicht gab — er wird rot, sobald jemand das Abschneiden
     /// zurueckbaut.
     #[test]
-    #[ignore = "braucht eine funktionierende iceoryx2-Umgebung. Hier scheitert \
-                anvil_node_create mit InternalError (fremde Registry, \
-                blacksmith-eigene Segmente in /dev/shm). Lauf: \
+    #[ignore = "needs a working iceoryx2 environment. Here \
+                anvil_node_create fails with InternalError (foreign registry, \
+                segments of the blacksmith user in /dev/shm). Run: \
                 cargo test -p anvil -- --ignored"]
     fn oversized_publish_is_rejected_not_truncated() {
         anvil_set_debug(1); // sonst schweigt der Fehlerpfad

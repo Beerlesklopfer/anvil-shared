@@ -93,18 +93,18 @@ pub enum BusError {
 impl core::fmt::Display for BusError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            BusError::Node(e) => write!(f, "Tongs-Bus: Knoten nicht angelegt: {e}"),
-            BusError::ServiceName(e) => write!(f, "Tongs-Bus: Dienstname ungueltig: {e}"),
+            BusError::Node(e) => write!(f, "Tongs-Bus: node not created: {e}"),
+            BusError::ServiceName(e) => write!(f, "Tongs-Bus: invalid service name: {e}"),
             BusError::IncompatibleType(e) => write!(
                 f,
-                "Tongs-Bus: '{SERVICE}' existiert mit anderem Typ — ein Peer mit \
-                 anderem Rahmenlayout oder anderer Bibliotheksfassung: {e}"
+                "Tongs-Bus: '{SERVICE}' exists with another type — a peer with \
+                 another frame layout or another library version: {e}"
             ),
-            BusError::Service(e) => write!(f, "Tongs-Bus: Dienst nicht geoeffnet: {e}"),
-            BusError::Publisher(e) => write!(f, "Tongs-Bus: Publisher nicht angelegt: {e}"),
-            BusError::Subscriber(e) => write!(f, "Tongs-Bus: Subscriber nicht angelegt: {e}"),
-            BusError::Send(e) => write!(f, "Tongs-Bus: Senden gescheitert: {e}"),
-            BusError::Receive(e) => write!(f, "Tongs-Bus: Empfangen gescheitert: {e}"),
+            BusError::Service(e) => write!(f, "Tongs-Bus: service not opened: {e}"),
+            BusError::Publisher(e) => write!(f, "Tongs-Bus: publisher not created: {e}"),
+            BusError::Subscriber(e) => write!(f, "Tongs-Bus: subscriber not created: {e}"),
+            BusError::Send(e) => write!(f, "Tongs-Bus: send failed: {e}"),
+            BusError::Receive(e) => write!(f, "Tongs-Bus: receive failed: {e}"),
         }
     }
 }
@@ -199,7 +199,7 @@ impl Bus {
         let dst = sample.payload_mut();
         if dst.len() != FRAME_SIZE {
             return Err(BusError::Send(format!(
-                "geliehener Rahmen hat {} statt {FRAME_SIZE} Byte",
+                "loaned frame has {} instead of {FRAME_SIZE} bytes",
                 dst.len()
             )));
         }
@@ -264,22 +264,22 @@ mod tests {
     #[test]
     fn a_frame_reaches_every_participant() {
         let cfg = private_config("rt");
-        let a = Bus::open_with_config("ForgeIEC/test/bus-a", &cfg).expect("a oeffnet");
-        let b = Bus::open_with_config("ForgeIEC/test/bus-b", &cfg).expect("b oeffnet");
+        let a = Bus::open_with_config("ForgeIEC/test/bus-a", &cfg).expect("a opens");
+        let b = Bus::open_with_config("ForgeIEC/test/bus-b", &cfg).expect("b opens");
         let mut f = [0u8; FRAME_SIZE];
         f[0] = 1;
         f[1] = 0x21;
         f[511] = 0xAB;
-        a.send(&f).expect("senden");
+        a.send(&f).expect("send");
         let got_b = b
             .receive()
-            .expect("b empfaengt")
-            .expect("b hat einen Rahmen");
+            .expect("b receives")
+            .expect("b has a frame");
         assert_eq!(got_b, f);
         let got_a = a
             .receive()
-            .expect("a empfaengt")
-            .expect("a hoert sich selbst");
+            .expect("a receives")
+            .expect("a hears itself");
         assert_eq!(got_a, f);
         assert!(b.receive().unwrap().is_none());
     }
@@ -296,11 +296,11 @@ mod tests {
         for i in 0..100u8 {
             let mut f = [0u8; FRAME_SIZE];
             f[0] = i;
-            sender.send(&f).expect("senden darf nicht scheitern");
+            sender.send(&f).expect("sending must not fail");
         }
         assert!(
             start.elapsed() < std::time::Duration::from_secs(1),
-            "der Sender hat gewartet"
+            "the sender waited"
         );
         let mut got = Vec::new();
         while let Some(f) = sleeper.receive().unwrap() {
@@ -308,9 +308,9 @@ mod tests {
         }
         assert!(
             got.len() <= SUBSCRIBER_BUFFER,
-            "{} Rahmen im Puffer",
+            "{} frames in the buffer",
             got.len()
         );
-        assert_eq!(got.last(), Some(&99), "der neueste Rahmen muss da sein");
+        assert_eq!(got.last(), Some(&99), "the newest frame must be there");
     }
 }

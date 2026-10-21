@@ -13,7 +13,7 @@ use std::process::Command;
 #[test]
 fn cmake_rechnet_dasselbe() {
     if Command::new("cmake").arg("--version").output().is_err() {
-        eprintln!("cmake fehlt — Kongruenznachweis uebersprungen");
+        eprintln!("cmake missing — congruence check skipped");
         return;
     }
     let dir = std::env::temp_dir().join("anvil-abi-kongruenz");
@@ -57,7 +57,7 @@ message("${h16}")
 
     assert_eq!(
         von_cmake, von_uns,
-        "CMake und Rust rechnen verschiedene ABI-Kennungen — \
-         genau das darf nicht passieren"
+        "CMake and Rust compute different ABI ids — \
+         exactly that must not happen"
     );
 }
