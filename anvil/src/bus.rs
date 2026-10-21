@@ -271,15 +271,9 @@ mod tests {
         f[1] = 0x21;
         f[511] = 0xAB;
         a.send(&f).expect("send");
-        let got_b = b
-            .receive()
-            .expect("b receives")
-            .expect("b has a frame");
+        let got_b = b.receive().expect("b receives").expect("b has a frame");
         assert_eq!(got_b, f);
-        let got_a = a
-            .receive()
-            .expect("a receives")
-            .expect("a hears itself");
+        let got_a = a.receive().expect("a receives").expect("a hears itself");
         assert_eq!(got_a, f);
         assert!(b.receive().unwrap().is_none());
     }
