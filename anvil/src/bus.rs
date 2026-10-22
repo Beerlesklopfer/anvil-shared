@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 Jörg Bernau <blacksmith@forgeiec.io>
+// SPDX-License-Identifier: Apache-2.0
 //! Der Transport des Tongs-Bus — `Anvil/tongsbus`, Rahmen fester Groesse.
 //!
 //! Spezifikation: `documentation/architecture/tongs-bus-v1.md` §4 (Studio-Repo).

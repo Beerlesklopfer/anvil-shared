@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 Jörg Bernau <blacksmith@forgeiec.io>
+// SPDX-License-Identifier: Apache-2.0
 //! Die ABI-Kennung des anvil_wrapper.
 //!
 //! ── Warum es dieses Crate gibt ──────────────────────────────────────────────

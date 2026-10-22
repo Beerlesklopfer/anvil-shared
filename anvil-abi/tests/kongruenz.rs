@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 Jörg Bernau <blacksmith@forgeiec.io>
+// SPDX-License-Identifier: Apache-2.0
 //! Rechnet CMake dasselbe wie wir?
 //!
 //! Die Kennung entsteht an vier Stellen, und CMake kann diese Rechnung nicht
