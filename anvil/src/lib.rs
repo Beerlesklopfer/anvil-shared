@@ -1,3 +1,5 @@
+// SPDX-FileCopyrightText: 2025-2026 Jörg Bernau <blacksmith@forgeiec.io>
+// SPDX-License-Identifier: Apache-2.0
 //! Anvil — plain-Rust IPC transport (iceoryx2 0.9) exporting the historical
 //! stable C ABI (see `anvil_iox_wrapper.h`).
 //!

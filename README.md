@@ -1,6 +1,6 @@
 # anvil-shared
 
-[![License](https://img.shields.io/badge/license-AGPL--3.0--or--later-blue.svg)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache--2.0%20%2F%20AGPL--3.0--or--later-blue.svg)](#license)
 
 Shared C++ glue code and pinned [iceoryx2](https://github.com/eclipse-iceoryx/iceoryx2)
 sources used by the two server-side components of the
@@ -37,7 +37,8 @@ anvil-shared/
 │   ├── i_anvil_data_sink.h    ← data sink interface
 │   └── anvil_data_sinker.hpp  ← sinker template implementation
 ├── iceoryx2_src/              ← git submodule, pinned upstream iceoryx2
-├── LICENSE                    ← AGPL-3.0-or-later
+├── LICENSE                    ← AGPL-3.0-or-later (repository default)
+├── LICENSES/Apache-2.0.txt    ← Apache-2.0 (anvil, anvil-abi, anvil_wrapper)
 └── README.md                  ← this file
 ```
 
@@ -126,8 +127,16 @@ shared-memory binary protocol must match exactly between publisher
 
 ## License
 
-[AGPL-3.0-or-later](LICENSE) — same license as the rest of the ForgeIEC
-ecosystem (Anvil, Bellows, ForgeIEC-Studio).
+This repository sits on the **Apache-2.0 vendor edge** of ForgeIEC
+(see `LICENSING.md` in the ForgeIEC Studio repository):
+
+- `anvil/` (crate `anvil`, shipped as `libanvil.a` and linked into every
+  generated PLC binary), `anvil-abi/` and the `anvil_wrapper/` headers:
+  [Apache-2.0](LICENSES/Apache-2.0.txt). Every source file carries an
+  `SPDX-License-Identifier: Apache-2.0` header.
+- Repository documentation and tooling: [AGPL-3.0-or-later](LICENSE).
+
+Copyright 2025-2026 Jörg Bernau <blacksmith@forgeiec.io>.
 
 The vendored iceoryx2 source tree is licensed under
 [Apache-2.0](https://github.com/eclipse-iceoryx/iceoryx2/blob/main/LICENSE-APACHE-2.0)
