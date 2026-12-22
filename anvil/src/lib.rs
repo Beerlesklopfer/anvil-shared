@@ -169,7 +169,7 @@ fn note_mismatch(service_name: &str) {
     eprintln!(
         "Anvil: ABI/type mismatch on '{service_name}' — another process uses a \
          DIFFERENT payload layout for the same topic. Rebuild + redeploy all \
-         peers (runtime/anvild/hearth) so they share one iceoryx2 version. \
+         peers (runtime/anvild/hearth) so they share one Anvil version. \
          Build-info: {}",
         build_info_str()
     );
