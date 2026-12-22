@@ -1,11 +1,11 @@
 /*
- * anvil_iox_wrapper.cpp - Anvil thin wrapper around IceOryx2 C binding
+ * anvil_iox_wrapper.cpp - Anvil thin wrapper around the IPC layer's C binding
  *
  * Part of the Anvil IPC transport layer for ForgeIEC / OpenPLC v3.
  *
  * When _anvil_src is defined, this file uses the real IPC FFI.
  * Otherwise it compiles as a no-op stub so the build succeeds without
- * IceOryx2 installed.
+ * the IPC layer installed.
  *
  * Copyright (C) 2025-2026 Blacksmith (blacksmith@forgeiec.io)
  * SPDX-License-Identifier: Apache-2.0
@@ -123,12 +123,12 @@ int anvil_get_mismatch_topics(char *buf, size_t buflen) {
 #ifdef _anvil_src
 
 /* ================================================================== */
-/*  Real implementation using IceOryx2 C binding                       */
+/*  Real implementation using the IPC layer's C binding                */
 /* ================================================================== */
 
 #include "iox2/iceoryx2.h"
 
-/* --- Internal structures holding IceOryx2 handles --- */
+/* --- Internal structures holding IPC-layer handles --- */
 
 struct anvil_node_s {
     iox2_node_h handle;
@@ -172,7 +172,7 @@ anvil_cleanup_dead_node_cb(enum iox2_node_state_e state,
 
         if (id_handle && cfg_handle) {
             iox2_config_h_ref cfg_ref = &cfg_handle;
-            /* iceoryx2 v0.9.0: NodeId -> UniqueNodeId rename (PR #1534);
+            /* IPC layer v0.9.0: NodeId -> UniqueNodeId rename (PR #1534);
              * iox2_dead_node_remove_stale_resources wurde umbenannt zu
              * _try_ Variante, success-out-Parameter ist weggefallen
              * (Return-Code IOX2_OK signalisiert Erfolg). */
@@ -191,7 +191,7 @@ anvil_cleanup_dead_node_cb(enum iox2_node_state_e state,
 }
 
 /*
- * Scan for dead iceoryx2 nodes and remove their stale services/shared memory.
+ * Scan for dead Anvil nodes and remove their stale services/shared memory.
  * This is critical after PLC recompilation when struct sizes change.
  */
 static void anvil_cleanup_dead_nodes(void) {
@@ -288,7 +288,7 @@ static int anvil_pub_try_create(anvil_node_t node, anvil_pub_t p,
     iox2_service_builder_pub_sub_h ps_builder =
         iox2_service_builder_pub_sub(svc_builder);
 
-    /* Set payload type details so IceOryx2 allocates enough shared memory.
+    /* Set payload type details so the IPC layer allocates enough shared memory.
      * Without this, the default payload size is 1 byte and send_copy fails
      * with LOAN_ERROR_EXCEEDS_MAX_LOAN_SIZE for larger payloads. */
     iox2_service_builder_pub_sub_set_payload_type_details(
@@ -536,7 +536,7 @@ int anvil_receive(anvil_sub_t sub, void *buf, size_t size) {
 #else /* !_anvil_src */
 
 /* ================================================================== */
-/*  Stub implementation (IceOryx2 not available)                       */
+/*  Stub implementation (IPC layer not available)                      */
 /* ================================================================== */
 
 anvil_node_t anvil_node_create(const char *) { return NULL; }
