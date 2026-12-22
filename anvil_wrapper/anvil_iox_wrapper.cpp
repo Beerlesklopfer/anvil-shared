@@ -1,11 +1,11 @@
 /*
- * anvil_iox_wrapper.cpp - Anvil thin wrapper around IceOryx2 C binding
+ * anvil_iox_wrapper.cpp - Anvil thin wrapper around the IPC layer's C binding
  *
  * Part of the Anvil IPC transport layer for ForgeIEC / OpenPLC v3.
  *
  * When _anvil_src is defined, this file uses the real IPC FFI.
  * Otherwise it compiles as a no-op stub so the build succeeds without
- * IceOryx2 installed.
+ * the IPC layer installed.
  *
  * Copyright (C) 2025-2026 Blacksmith (blacksmith@forgeiec.io)
  * SPDX-License-Identifier: Apache-2.0
@@ -123,12 +123,12 @@ int anvil_get_mismatch_topics(char *buf, size_t buflen) {
 #ifdef _anvil_src
 
 /* ================================================================== */
-/*  Real implementation using IceOryx2 C binding                       */
+/*  Real implementation using the IPC layer's C binding                */
 /* ================================================================== */
 
 #include "iox2/iceoryx2.h"
 
-/* --- Internal structures holding IceOryx2 handles --- */
+/* --- Internal structures holding IPC-layer handles --- */
 
 struct anvil_node_s {
     iox2_node_h handle;
@@ -147,7 +147,7 @@ struct anvil_subscriber_s {
 /* --- Dead-node cleanup (proactive + reactive) --- */
 
 /*
- * Callback for iox2_node_list(): clean up dead nodes.
+ * Callback for the IPC layer's node listing: clean up dead nodes.
  * When a PLC program is recompiled with different HMI variables, the struct
  * size changes and stale services from the old process block open_or_create
  * with O_INCOMPATIBLE_TYPES (err=3). Cleaning dead nodes removes these.
@@ -172,10 +172,10 @@ anvil_cleanup_dead_node_cb(enum iox2_node_state_e state,
 
         if (id_handle && cfg_handle) {
             iox2_config_h_ref cfg_ref = &cfg_handle;
-            /* iceoryx2 v0.9.0: NodeId -> UniqueNodeId rename (PR #1534);
-             * iox2_dead_node_remove_stale_resources wurde umbenannt zu
-             * _try_ Variante, success-out-Parameter ist weggefallen
-             * (Return-Code IOX2_OK signalisiert Erfolg). */
+            /* IPC layer v0.9.0: NodeId -> UniqueNodeId rename (PR #1534);
+             * das Entfernen der Ressourcen toter Nodes heisst jetzt
+             * _try_-Variante, success-out-Parameter ist weggefallen
+             * (Return-Code OK signalisiert Erfolg). */
             int ret = iox2_dead_node_try_remove_stale_resources(
                 iox2_service_type_e_IPC,
                 &id_handle, cfg_ref);
@@ -191,7 +191,7 @@ anvil_cleanup_dead_node_cb(enum iox2_node_state_e state,
 }
 
 /*
- * Scan for dead iceoryx2 nodes and remove their stale services/shared memory.
+ * Scan for dead Anvil nodes and remove their stale services/shared memory.
  * This is critical after PLC recompilation when struct sizes change.
  */
 static void anvil_cleanup_dead_nodes(void) {
@@ -200,7 +200,7 @@ static void anvil_cleanup_dead_nodes(void) {
     int ret = iox2_node_list(iox2_service_type_e_IPC, cfg,
                              anvil_cleanup_dead_node_cb, NULL);
     if (ret != IOX2_OK && anvil_debug >= 1)
-        fprintf(stderr, "Anvil: iox2_node_list failed (err=%d)\n", ret);
+        fprintf(stderr, "Anvil: node list failed (err=%d)\n", ret);
     if (anvil_dead_nodes_cleaned > 0)
         fprintf(stderr, "Anvil: Cleaned %d dead node(s)\n", anvil_dead_nodes_cleaned);
 }
@@ -236,7 +236,7 @@ anvil_node_t anvil_node_create(const char *name) {
 
     if (ret != IOX2_OK) {
         if (anvil_debug >= 1)
-            fprintf(stderr, "Anvil: iox2_node_builder_create failed (err=%d)\n", ret);
+            fprintf(stderr, "Anvil: node create failed (err=%d)\n", ret);
         free(n);
         return NULL;
     }
@@ -260,7 +260,7 @@ void anvil_node_destroy(anvil_node_t node) {
 
 /*
  * Internal: attempt to open_or_create a pub-sub service and create a publisher.
- * Returns IOX2_OK on success and fills p->handle, or an error code on failure.
+ * Returns the IPC layer's OK code on success and fills p->handle, or an error code on failure.
  */
 static int anvil_pub_try_create(anvil_node_t node, anvil_pub_t p,
                                 const char *service_name, size_t payload_size) {
@@ -288,7 +288,7 @@ static int anvil_pub_try_create(anvil_node_t node, anvil_pub_t p,
     iox2_service_builder_pub_sub_h ps_builder =
         iox2_service_builder_pub_sub(svc_builder);
 
-    /* Set payload type details so IceOryx2 allocates enough shared memory.
+    /* Set payload type details so the IPC layer allocates enough shared memory.
      * Without this, the default payload size is 1 byte and send_copy fails
      * with LOAN_ERROR_EXCEEDS_MAX_LOAN_SIZE for larger payloads. */
     iox2_service_builder_pub_sub_set_payload_type_details(
@@ -394,7 +394,7 @@ int anvil_publish(anvil_pub_t pub, const void *data, size_t size) {
 
 /*
  * Internal: attempt to open_or_create a pub-sub service and create a subscriber.
- * Returns IOX2_OK on success and fills s->handle, or an error code on failure.
+ * Returns the IPC layer's OK code on success and fills s->handle, or an error code on failure.
  */
 static int anvil_sub_try_create(anvil_node_t node, anvil_sub_t s,
                                 const char *service_name, size_t payload_size) {
@@ -504,7 +504,7 @@ int anvil_receive(anvil_sub_t sub, void *buf, size_t size) {
     anvil_sub_count++;
     if (ret != IOX2_OK) {
         if (anvil_debug >= 2 && (anvil_sub_count <= 5 || anvil_sub_count % 100000 == 0))
-            fprintf(stderr, "Anvil: receive ret=%d (not IOX2_OK=%d, calls=%lu)\n",
+            fprintf(stderr, "Anvil: receive ret=%d (expected %d, calls=%lu)\n",
                    ret, IOX2_OK, anvil_sub_count);
         return -1;
     }
@@ -536,7 +536,7 @@ int anvil_receive(anvil_sub_t sub, void *buf, size_t size) {
 #else /* !_anvil_src */
 
 /* ================================================================== */
-/*  Stub implementation (IceOryx2 not available)                       */
+/*  Stub implementation (IPC layer not available)                      */
 /* ================================================================== */
 
 anvil_node_t anvil_node_create(const char *) { return NULL; }
