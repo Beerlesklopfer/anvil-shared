@@ -765,7 +765,7 @@ mod publish_size_tests {
     /// die es damals nicht gab — er wird rot, sobald jemand das Abschneiden
     /// zurueckbaut.
     #[test]
-    #[ignore = "needs a working iceoryx2 environment. Here \
+    #[ignore = "needs a working Anvil-IPC environment. Here \
                 anvil_node_create fails with InternalError (foreign registry, \
                 segments of the blacksmith user in /dev/shm). Run: \
                 cargo test -p anvil -- --ignored"]

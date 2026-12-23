@@ -7,8 +7,8 @@ Jörg Bernau.
 ## How to contribute
 
 The [README](README.md) describes how this repository is consumed as a
-submodule, how to build the iceoryx2 C-FFI library for inspection and
-how to update the iceoryx2 pin.
+submodule, how to build the Anvil-IPC C-FFI library for inspection and
+how to update the Anvil-IPC pin.
 
 ## Language
 
